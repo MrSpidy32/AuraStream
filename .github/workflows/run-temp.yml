@@ -1,0 +1,179 @@
+name: Run AuraStream (Temp Quick Tunnel)
+
+on:
+  workflow_dispatch:
+    inputs:
+      duration_minutes:
+        description: "How long to keep running (1-350 min, GHA max is 360)"
+        required: false
+        default: "60"
+      port:
+        description: "Local HTTP port"
+        required: false
+        default: "8080"
+      release_tag:
+        description: "Release tag to download binary from (default: latest)"
+        required: false
+        default: "latest"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: aurastream-temp-runner
+  cancel-in-progress: true
+
+jobs:
+  run:
+    name: Temp Host (Cloudflare Quick Tunnel)
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - name: Validate inputs and prepare workspace
+        id: cfg
+        run: |
+          DUR="${{ inputs.duration_minutes }}"
+          PORT="${{ inputs.port }}"
+          if ! [[ "$DUR" =~ ^[0-9]+$ ]] || [ "$DUR" -lt 1 ] || [ "$DUR" -gt 350 ]; then
+            echo "duration_minutes must be between 1 and 350"
+            exit 1
+          fi
+          if ! [[ "$PORT" =~ ^[0-9]+$ ]] || [ "$PORT" -lt 1024 ] || [ "$PORT" -gt 65535 ]; then
+            echo "port must be between 1024 and 65535"
+            exit 1
+          fi
+          echo "duration_secs=$((DUR * 60))" >> "$GITHUB_OUTPUT"
+          echo "port=$PORT" >> "$GITHUB_OUTPUT"
+
+      - name: Download AuraStream binary and cloudflared
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          mkdir -p /tmp/as-run/data
+          if [ "$TAG" = "latest" ]; then
+            URL="https://github.com/${{ github.repository }}/releases/latest/download/aurastream-linux-x86_64.tar.gz"
+          else
+            URL="https://github.com/${{ github.repository }}/releases/download/${TAG}/aurastream-linux-x86_64.tar.gz"
+          fi
+          curl -fsSL "$URL" -o /tmp/as-run/aurastream.tar.gz
+          tar -C /tmp/as-run -xzf /tmp/as-run/aurastream.tar.gz
+          chmod +x /tmp/as-run/aurastream-linux-x86_64
+
+          curl -fsSL "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64" -o /tmp/as-run/cloudflared
+          chmod +x /tmp/as-run/cloudflared
+
+      - name: Decode ENV_B64 secret
+        env:
+          ENV_B64: ${{ secrets.ENV_B64 }}
+        run: |
+          if [ -z "$ENV_B64" ]; then
+            echo "Missing repository secret ENV_B64 (base64-encoded .env)"
+            exit 1
+          fi
+          umask 077
+          printf '%s' "$ENV_B64" | tr -d '[:space:]' | base64 -d > /tmp/as-run/.env
+          echo "Decoded .env ($(wc -l < /tmp/as-run/.env) lines)"
+
+      - name: Start Quick Tunnel and AuraStream
+        env:
+          PORT: ${{ steps.cfg.outputs.port }}
+          DURATION_SECS: ${{ steps.cfg.outputs.duration_secs }}
+        run: |
+          set -euo pipefail
+          CF_LOG=/tmp/as-run/cloudflared.log
+          AS_LOG=/tmp/as-run/aurastream.log
+          CF_PID=""
+          AS_PID=""
+
+          cleanup() {
+            [ -n "$AS_PID" ] && kill "$AS_PID" 2>/dev/null || true
+            [ -n "$CF_PID" ] && kill "$CF_PID" 2>/dev/null || true
+            rm -f /tmp/as-run/.env
+          }
+          trap cleanup EXIT
+
+          /tmp/as-run/cloudflared tunnel --no-autoupdate --url "http://127.0.0.1:${PORT}" > "$CF_LOG" 2>&1 &
+          CF_PID=$!
+
+          TUNNEL_URL=""
+          for _ in $(seq 1 40); do
+            TUNNEL_URL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' "$CF_LOG" | head -n1 || true)
+            if [ -n "$TUNNEL_URL" ]; then
+              break
+            fi
+            sleep 1
+          done
+          if [ -z "$TUNNEL_URL" ]; then
+            echo "Failed to obtain trycloudflare.com URL"
+            cat "$CF_LOG"
+            exit 1
+          fi
+
+          echo "=========================================="
+          echo "TEMP URL:   ${TUNNEL_URL}"
+          echo "DASHBOARD:  ${TUNNEL_URL}/status"
+          echo "JSON API:   ${TUNNEL_URL}/api/status"
+          echo "HEALTH:     ${TUNNEL_URL}/health"
+          echo "DURATION:   ${DURATION_SECS}s"
+          echo "=========================================="
+
+          {
+            echo "### AuraStream Temporary Tunnel"
+            echo "- **Base URL:** ${TUNNEL_URL}"
+            echo "- **Dashboard:** ${TUNNEL_URL}/status"
+            echo "- **JSON API:** ${TUNNEL_URL}/api/status"
+            echo "- **Health:** ${TUNNEL_URL}/health"
+            echo "- **Duration:** $((DURATION_SECS / 60)) min"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          # Save workflow port before sourcing .env so .env cannot override tunnel binding.
+          RUNNER_PORT="$PORT"
+          set -a
+          # shellcheck disable=SC1091
+          source /tmp/as-run/.env
+          set +a
+
+          export BIND_ADDRESS="127.0.0.1"
+          export PORT="$RUNNER_PORT"
+          export DATA_DIR="/tmp/as-run/data"
+          export PUBLIC_BASE_URL="${TUNNEL_URL}/"
+          export HAS_SSL="true"
+          export NO_PORT="true"
+          export KEEPALIVE_ENABLED="false"
+          export MIMALLOC_PURGE_DELAY="${MIMALLOC_PURGE_DELAY:-10}"
+          export RUST_LOG="${RUST_LOG:-aurastream=info,auragram=warn}"
+
+          cd /tmp/as-run
+          ./aurastream-linux-x86_64 > "$AS_LOG" 2>&1 &
+          AS_PID=$!
+
+          # Wait for startup and print non-secret status lines.
+          for _ in $(seq 1 60); do
+            if ! kill -0 "$AS_PID" 2>/dev/null; then
+              echo "AuraStream exited unexpectedly"
+              tail -n 50 "$AS_LOG"
+              exit 1
+            fi
+            if curl -fsS "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          tail -n 25 "$AS_LOG"
+
+          END_TS=$(( $(date +%s) + DURATION_SECS ))
+          while [ "$(date +%s)" -lt "$END_TS" ]; do
+            if ! kill -0 "$AS_PID" 2>/dev/null; then
+              echo "AuraStream process stopped"
+              tail -n 50 "$AS_LOG"
+              exit 1
+            fi
+            if ! kill -0 "$CF_PID" 2>/dev/null; then
+              echo "cloudflared process stopped"
+              tail -n 30 "$CF_LOG"
+              exit 1
+            fi
+            sleep 30
+          done
+          echo "Requested duration complete; shutting down cleanly."
