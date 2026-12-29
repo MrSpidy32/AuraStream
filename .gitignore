@@ -1,0 +1,5 @@
+/target
+*.redb
+.env
+*.log
+*.bin

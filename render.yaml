@@ -1,0 +1,67 @@
+services:
+  - type: web
+    name: aurastream
+    runtime: image
+    image:
+      url: ghcr.io/mrspidy32/aurastream:latest
+    plan: free
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      # Required credentials (filled in Render dashboard on Blueprint import)
+      - key: API_ID
+        sync: false
+      - key: API_HASH
+        sync: false
+      - key: BOT_TOKEN
+        sync: false
+      - key: FLOG_CHANNEL
+        sync: false
+      - key: OWNER_ID
+        sync: false
+      - key: PREMIUM_USERS
+        sync: false
+
+      # Optional extra fleet bots / session strings (>= 100 chars)
+      # Add MULTI_TOKEN1, MULTI_TOKEN2, ... in Render Environment if desired.
+      # Keep 2–6 bots on free ephemeral instances to reduce login FLOOD_WAIT on restarts.
+
+      # Server & keep-alive (Render injects PORT and RENDER_EXTERNAL_URL automatically)
+      - key: BIND_ADDRESS
+        value: 0.0.0.0
+      - key: HAS_SSL
+        value: "true"
+      - key: NO_PORT
+        value: "true"
+      - key: MODE
+        value: primary
+      - key: DATA_DIR
+        value: /data
+      - key: FILE_TTL_SECS
+        value: "86400"
+      - key: KEEPALIVE_ENABLED
+        value: "true"
+      - key: KEEPALIVE_INTERVAL_SECS
+        value: "300"
+
+      # Tuned for Render Free (512 MB RAM / 0.1 vCPU)
+      - key: CHUNK_SIZE
+        value: "524288"
+      - key: STREAM_WORKERS
+        value: "6"
+      - key: PREMIUM_STREAM_WORKERS
+        value: "12"
+      - key: POOL_SIZE
+        value: "12"
+      - key: CHUNK_TIMEOUT_SECS
+        value: "15"
+      - key: GATE_SHARED_CHUNKS
+        value: "12"
+      - key: GATE_PREMIUM_CHUNKS
+        value: "12"
+      - key: MAX_INFLIGHT_BYTES
+        value: "67108864"
+      - key: MIMALLOC_PURGE_DELAY
+        value: "10"
+      - key: RUST_LOG
+        value: aurastream=info,auragram=warn
